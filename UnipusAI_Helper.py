@@ -7757,9 +7757,39 @@ class PublishQuestionParser:
             text = ''
         if not text.strip():
             try:
-                text = self.driver.execute_script(
-                    'return arguments[0] && arguments[0].innerText ? arguments[0].innerText : "";',
-                    element) or ''
+                text = self.driver.execute_script("""
+                    const el = arguments[0];
+                    if (!el) return "";
+                    if (el.innerText && el.innerText.trim()) return el.innerText;
+                    const isHidden = node => {
+                        if (!node || node.nodeType !== 1) return false;
+                        if (node.hasAttribute('hidden')) return true;
+                        if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+                        const tag = (node.tagName || '').toUpperCase();
+                        if (tag === 'SCRIPT' || tag === 'STYLE') return true;
+                        if (node.style && node.style.display === 'none') return true;
+                        try {
+                            const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
+                            if (cs && cs.display === 'none') return true;
+                        } catch (e) {}
+                        return false;
+                    };
+                    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                        if (isHidden(cur)) return "";
+                    }
+                    const parts = [];
+                    const walk = node => {
+                        if (!node) return;
+                        if (node.nodeType === 3) {
+                            if (node.nodeValue) parts.push(node.nodeValue);
+                            return;
+                        }
+                        if (node.nodeType !== 1 || isHidden(node)) return;
+                        for (const child of node.childNodes) walk(child);
+                    };
+                    walk(el);
+                    return parts.join('');
+                """, element) or ''
             except Exception:
                 text = ''
         return self.clean_text(text, limit)
@@ -13132,6 +13162,265 @@ class AISolver:
             return False
         return True
 
+    @staticmethod
+    def _is_quiz_result_text(text: str) -> bool:
+        body = text or ''
+        if re.search(r'(?:(?:最终|本轮|本次)?得分|(?:最终|本轮|本次)成绩)\s*[：:]?\s*\d+(?:\.\d+)?', body):
+            return True
+        if re.search(r'共?答对\s*\d+\s*[/题]', body):
+            return True
+        return bool(re.search(r'正确率\s*[：:]?\s*\d+(?:\.\d+)?\s*%?', body))
+
+    @staticmethod
+    def _has_quiz_post_submit_text(text: str) -> bool:
+        body = text or ''
+        return any(k in body for k in (
+            '最终得分', '本轮得分', '本次得分', '本轮成绩', '本次成绩',
+            '再次作答', '重新挑战', '重新作答', '再答一次', '再测一次', '再来一轮',
+            '进入下一轮', '继续挑战', '答案解析', '查看解析', '答题报告', '答题结果', '成绩提交',
+        ))
+
+    @staticmethod
+    def _has_visible_quiz_submit_button(driver) -> bool:
+        for xpath in (
+            "//button[normalize-space(.)='提交']",
+            "//span[normalize-space(.)='提交']",
+        ):
+            try:
+                btns = driver.find_elements(By.XPATH, xpath) or []
+            except Exception:
+                continue
+            for el in btns:
+                try:
+                    if not hasattr(el, 'is_displayed') or el.is_displayed():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _find_visible_button(self, locator):
+        try:
+            btns = self.driver.find_elements(*locator) or []
+        except Exception:
+            return None
+        for btn in btns:
+            try:
+                if (not hasattr(btn, 'is_displayed') or btn.is_displayed()) and (
+                    not hasattr(btn, 'is_enabled') or btn.is_enabled()
+                ):
+                    return btn
+            except Exception:
+                continue
+        return None
+
+    def _find_visible_quiz_score_submit_button(self):
+        return self._find_visible_button((
+            By.XPATH,
+            "//button[contains(normalize-space(.), '成绩提交')] | //span[normalize-space(.)='成绩提交']",
+        ))
+
+    def _finalize_quiz_score_submit(self, frame) -> Optional[bool]:
+        """若多轮小测出分后出现「成绩提交」按钮，点击它并确认弹窗，使平台正式写入成绩与完成状态。
+
+        返回 None 表示无需二次提交；True 表示已提交确认；False 表示按钮存在但点击或确认失败。
+        """
+        score_btn = self._find_visible_quiz_score_submit_button()
+        if score_btn is None:
+            return None
+        controller = self._accuracy_controller()
+        if controller.enabled:
+            print(f'    提示：当前目标正确率为 {controller.label}，自动点击「成绩提交」将直接锁定本轮成绩')
+        if not WebDriverHelper.safe_click(self.driver, score_btn):
+            print('    「成绩提交」按钮点击失败，请手动确认最终成绩')
+            return False
+        print('    已点击「成绩提交」，正在确认写入最终成绩...')
+        confirm_loc = (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")
+        deadline = time.monotonic() + 8.0
+        while not self._should_stop() and time.monotonic() < deadline:
+            inner_hit = self._find_visible_button(confirm_loc)
+            if inner_hit is not None:
+                if not WebDriverHelper.safe_click(self.driver, inner_hit):
+                    print('    「成绩提交」二次确认按钮点击失败，请手动确认最终成绩')
+                    return False
+                self.stop_requested.wait(0.8)
+                return True
+            switched_parent = False
+            try:
+                self.driver.switch_to.parent_frame()
+                switched_parent = True
+                parent_confirm = self._find_visible_button(confirm_loc)
+            except Exception:
+                parent_confirm = None
+            if parent_confirm is not None:
+                clicked = WebDriverHelper.safe_click(self.driver, parent_confirm)
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    pass
+                if not clicked:
+                    print('    「成绩提交」二次确认按钮点击失败，请手动确认最终成绩')
+                    return False
+                self.stop_requested.wait(0.8)
+                return True
+            if switched_parent:
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    try:
+                        still_has_quiz_frame = bool(
+                            self.driver.find_elements(By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')
+                        )
+                    except Exception:
+                        still_has_quiz_frame = True
+                    if not still_has_quiz_frame:
+                        return True
+                    print('    「成绩提交」后切回测验框失败，请手动确认最终成绩')
+                    return False
+            if self._find_visible_quiz_score_submit_button() is None:
+                return True
+            try:
+                if '最终得分' in (self.driver.find_element(By.TAG_NAME, 'body').text or ''):
+                    return True
+            except Exception:
+                pass
+            if self.stop_requested.wait(0.35):
+                return False
+        print('    「成绩提交」未能确认写入最终成绩，请手动检查')
+        return False
+
+    def _publish_wait_quiz_groups_rendered(self, timeout: float = 6.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                max_len = self.driver.execute_script("""
+                    const gs = [...document.querySelectorAll('[data-ipublish-question-group-type]')];
+                    if (!gs.length) return 0;
+                    return Math.max(...gs.map(g => (g.textContent || '').replace(/\\s+/g, ' ').trim().length));
+                """)
+            except Exception:
+                return True
+            if not isinstance(max_len, (int, float)) or max_len >= 12:
+                return True
+            if self.stop_requested.wait(0.25):
+                return False
+        return not self._should_stop()
+
+    def _publish_slide_carousel_to_group(self, group_el) -> None:
+        """横向轮播小测（如 Activating subject knowledge）：题组在视口右侧外时循环点「下一题」滑入。"""
+        probe_js = (
+            'const el = arguments[0]; if (!el || !el.getBoundingClientRect) return null; '
+            'const r = el.getBoundingClientRect(); '
+            'const vw = window.innerWidth || 0; '
+            'return {offRight: r.width > 0 && r.left >= Math.max(120, Math.floor(vw * 0.5)), left: r.left};'
+        )
+        try:
+            prev_left = None
+            for _ in range(6):
+                pos = self.driver.execute_script(probe_js, group_el)
+                if isinstance(pos, dict):
+                    off_right = pos.get('offRight') is True
+                    cur_left = pos.get('left')
+                else:
+                    off_right = pos is True
+                    cur_left = None
+                if not off_right:
+                    break
+                if (
+                    prev_left is not None
+                    and isinstance(cur_left, (int, float))
+                    and abs(cur_left - prev_left) < 1.0
+                ):
+                    break
+                prev_left = cur_left if isinstance(cur_left, (int, float)) else None
+                next_btns = self.driver.find_elements(
+                    By.XPATH, "//span[normalize-space(.)='下一题'] | //button[normalize-space(.)='下一题']"
+                ) or []
+                clicked_next = False
+                for nb in next_btns:
+                    try:
+                        if hasattr(nb, 'is_displayed') and not nb.is_displayed():
+                            continue
+                        if hasattr(nb, 'is_enabled') and not nb.is_enabled():
+                            continue
+                        if WebDriverHelper.safe_click(self.driver, nb):
+                            clicked_next = True
+                            if self.stop_requested.wait(0.35):
+                                return
+                            break
+                    except Exception:
+                        continue
+                if not clicked_next:
+                    break
+        except Exception:
+            pass
+
+    def _publish_confirm_and_wait_quiz_graded(self, frame, pre_submit_round: Optional[int]) -> bool:
+        """兼容父框二次确认、iframe 内确认与无确认直接出分三种路径，并等待判分完成。"""
+        confirm_loc = (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")
+
+        def _click_confirm_if_visible() -> Optional[bool]:
+            switched_parent = False
+            try:
+                self.driver.switch_to.parent_frame()
+                switched_parent = True
+                parent_btn = self._find_visible_button(confirm_loc)
+            except Exception:
+                parent_btn = None
+            if parent_btn is not None:
+                ok = WebDriverHelper.safe_click(self.driver, parent_btn)
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    pass
+                return bool(ok)
+            if switched_parent:
+                self.driver.switch_to.frame(frame)
+            inner_btn = self._find_visible_button(confirm_loc)
+            if inner_btn is not None:
+                return bool(WebDriverHelper.safe_click(self.driver, inner_btn))
+            return None
+
+        def _quiz_graded(drv) -> bool:
+            body_txt = drv.find_element(By.TAG_NAME, 'body').text or ''
+            if self._is_quiz_result_text(body_txt):
+                return True
+            if pre_submit_round is not None:
+                m_r = re.search(r'第\s*(\d+)\s*轮', body_txt)
+                if m_r and int(m_r.group(1)) > pre_submit_round:
+                    return True
+            return (
+                not self._has_visible_quiz_submit_button(drv)
+                and self._has_quiz_post_submit_text(body_txt)
+            )
+
+        clicked_immediate = _click_confirm_if_visible()
+        if clicked_immediate is False:
+            return False
+        if clicked_immediate is None:
+            try:
+                already_graded = _quiz_graded(self.driver)
+            except Exception:
+                already_graded = False
+            if not already_graded:
+                self.driver.switch_to.parent_frame()
+                parent_confirm = None
+                try:
+                    parent_confirm = WebDriverWait(self.driver, 4).until(EC.element_to_be_clickable(confirm_loc))
+                except Exception:
+                    parent_confirm = None
+                if parent_confirm:
+                    if not WebDriverHelper.safe_click(self.driver, parent_confirm):
+                        self.driver.switch_to.frame(frame)
+                        return False
+                self.driver.switch_to.frame(frame)
+                if not parent_confirm:
+                    inner_hit = self._find_visible_button(confirm_loc)
+                    if inner_hit is not None and not WebDriverHelper.safe_click(self.driver, inner_hit):
+                        return False
+
+        WebDriverWait(self.driver, 30).until(_quiz_graded)
+        return True
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
@@ -13161,6 +13450,8 @@ class AISolver:
                     (By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')))
                 self.driver.switch_to.frame(frame)
                 WebDriverWait(self.driver, 20).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type]'))
+                if not self._publish_wait_quiz_groups_rendered():
+                    return False
                 text = self.driver.find_element(By.TAG_NAME, 'body').text
                 if '最终得分' in text or '再次作答' in text:
                     print('    单元测试已有成绩，保留现有结果')
@@ -13204,6 +13495,8 @@ class AISolver:
                     parsed.append((state, kind, questions, group_passages))
                 if not parsed:
                     return False
+                total_questions = sum(len(qs) for _, _, qs, _ in parsed)
+                executed_count = 0
                 for state, kind, questions, group_passages in parsed:
                     self.ai_client.force_reset('单元测试题组')
                     for passage in group_passages:
@@ -13229,28 +13522,37 @@ class AISolver:
                         prepared_items, enforce_submit_floor=False
                     )
                     for (question, _), answer in zip(prepared_items, adjusted_answers):
+                        self._publish_slide_carousel_to_group(state.get('element'))
                         if not answer or not self.publish_executor.execute(question, answer):
                             print('    测试未完整填写，保留当前进度')
                             return False
-                text = self.driver.find_element(By.TAG_NAME, 'body').text
-                progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
-                if not progress or int(progress.group(1)) == 0 or len(set(progress.groups())) != 1:
+                        executed_count += 1
+                text = self.driver.find_element(By.TAG_NAME, 'body').text or ''
+                if '答题卡共计' in text:
+                    progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
+                    if not progress or int(progress.group(1)) == 0 or len(set(progress.groups())) != 1:
+                        print('    无法确认测试全部答完，不提交')
+                        return False
+                elif total_questions <= 0 or executed_count != total_questions:
                     print('    无法确认测试全部答完，不提交')
                     return False
-                submit = self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
+                pre_submit_round_match = re.search(r'第\s*(\d+)\s*轮', text)
+                pre_submit_round = int(pre_submit_round_match.group(1)) if pre_submit_round_match else None
+                submit = (
+                    self.driver.find_elements(By.XPATH, "//button[.//span[normalize-space(.)='提交']]")
+                    or self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
+                )
                 if not submit or not WebDriverHelper.safe_click(self.driver, submit[-1]):
                     return False
-                self.driver.switch_to.parent_frame()
-                confirm = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(
-                    (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")))
-                if not WebDriverHelper.safe_click(self.driver, confirm):
+                if not self._publish_confirm_and_wait_quiz_graded(frame, pre_submit_round):
                     return False
-                self.driver.switch_to.frame(frame)
-                WebDriverWait(self.driver, 30).until(lambda d: '最终得分' in d.find_element(By.TAG_NAME, 'body').text)
+                if self._finalize_quiz_score_submit(frame) is False:
+                    print('    单元测试已完成本轮判分，但最终「成绩提交」失败，请手动确认')
+                    return False
                 print('    单元测试已提交并生成成绩')
                 return True
             except Exception as exc:
-                print(f'    单元测试处理失败: {str(exc)[:100]}')
+                print(f'    单元测试处理失败: {type(exc).__name__}: {str(exc)[:100]}')
                 return False
 
     def _publish_prepare_scope(self, task_name: str = '', timeout: float = 45.0) -> bool:
