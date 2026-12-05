@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -9,7 +10,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import UnipusAI_Helper as m
 from unipus_helper import accuracy_control as ac
@@ -620,6 +622,267 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             total_blanks=4,
         )
         self.assertEqual(shifted_with_spaces, "2. 13 billion")
+
+
+class ImageContextAndFallbackTests(unittest.TestCase):
+    @staticmethod
+    def _make_solver(screenshot: bool = False):
+        solver = object.__new__(m.AISolver)
+        solver.config = MagicMock(screenshot=screenshot)
+        solver.driver = MagicMock()
+        return solver
+
+    @staticmethod
+    def _make_client():
+        client = object.__new__(m.OpenAICompatibleClient)
+        client.enabled = True
+        client.config = SimpleNamespace(
+            base_url="https://api.example.invalid/v1",
+            model="deepseek-chat",
+            temperature=0.0,
+            max_tokens=4096,
+        )
+        client.conversation_history = []
+        client.material_messages = []
+        client.client = MagicMock()
+        return client
+
+    def test_visual_filtering_short_side_dims_none_and_framework_svgs(self):
+        solver = self._make_solver(screenshot=False)
+        q_el = MagicMock()
+        q_el.find_elements.return_value = []
+
+        # Tiny icon (<40x40) and narrow banners/dividers (short side <40) must NOT trigger
+        for dims in ({"width": 18, "height": 18}, {"width": 800, "height": 16}, {"width": 12, "height": 300}):
+            with self.subTest(img_dims=dims):
+                img = MagicMock()
+                img.size = dims
+                el = MagicMock()
+                el.find_elements.side_effect = lambda by, sel, _i=img: [_i] if "img" in sel else []
+                q_fill = m.Question(number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=el)
+                q_choice = m.Question(number=1, text="Choose", q_type=m.QuestionType.SINGLE_CHOICE, element=el)
+                self.assertFalse(solver._requires_image_context([q_fill]))
+                self.assertFalse(solver._has_optional_image_context([q_fill]))
+                self.assertFalse(solver._requires_image_context([q_choice]))
+                self.assertFalse(solver._has_optional_image_context([q_choice]))
+
+        # Unreadable dimensions (dims is None) must NOT fail-open into image requirement
+        unknown_img = MagicMock()
+        unknown_img.size = None
+        unknown_img.rect = None
+        el_unknown = MagicMock()
+        el_unknown.find_elements.side_effect = lambda by, sel: [unknown_img] if "img" in sel else []
+        q_unknown_choice = m.Question(
+            number=1, text="Choose", q_type=m.QuestionType.SINGLE_CHOICE, element=el_unknown,
+        )
+        q_unknown_fill = m.Question(
+            number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=el_unknown,
+        )
+        self.assertFalse(solver._requires_image_context([q_unknown_choice]))
+        self.assertFalse(solver._has_optional_image_context([q_unknown_choice]))
+        self.assertFalse(solver._requires_image_context([q_unknown_fill]))
+        self.assertFalse(solver._has_optional_image_context([q_unknown_fill]))
+
+        # React Flow framework SVGs on LINK_MATCH and decorative icon SVGs must be excluded
+        for cls_name, extra_attrs in (
+            ("react-flow__edges react-flow__container", {}),
+            ("react-flow__edge", {}),
+            ("react-flow__background", {}),
+            ("anticon anticon-play", {}),
+            ("chart-wrapper", {"aria-hidden": "true"}),
+            ("chart-wrapper", {"data-icon": "arrow-right"}),
+        ):
+            with self.subTest(svg_class=cls_name, extra_attrs=extra_attrs):
+                svg = MagicMock()
+                svg.tag_name = "svg"
+                svg.size = {"width": 500, "height": 300}
+                attrs = {"class": cls_name, **extra_attrs}
+                svg.get_attribute.side_effect = lambda name, _a=attrs: _a.get(name)
+                group = MagicMock()
+                group.find_elements.side_effect = lambda by, sel, _s=svg: [_s] if "svg" in sel else []
+                q_link = m.Question(
+                    number=1, text="Match items", q_type=m.QuestionType.LINK_MATCH,
+                    element=group, group=group,
+                )
+                self.assertFalse(solver._requires_image_context([q_link]))
+                self.assertFalse(solver._has_optional_image_context([q_link]))
+
+        # Non-choice group diagram/chart triggers OPTIONAL visual context only (require_image stays False)
+        diagram_img = MagicMock()
+        diagram_img.size = {"width": 460, "height": 130}
+        group_img = MagicMock()
+        group_img.find_elements.side_effect = lambda by, sel: [diagram_img] if "img" in sel else []
+        q_fill_diagram = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_img,
+        )
+        self.assertFalse(solver._requires_image_context([q_fill_diagram]))
+        self.assertTrue(solver._has_optional_image_context([q_fill_diagram]))
+
+        chart_svg = MagicMock()
+        chart_svg.tag_name = "svg"
+        chart_svg.size = {"width": 320, "height": 180}
+        chart_svg.get_attribute.side_effect = lambda name: "recharts-surface" if name == "class" else None
+        group_svg = MagicMock()
+        group_svg.find_elements.side_effect = lambda by, sel: [chart_svg] if "svg" in sel else []
+        q_text_chart = m.Question(
+            number=1, text="Explain chart", q_type=m.QuestionType.TEXT,
+            element=q_el, group=group_svg,
+        )
+        self.assertFalse(solver._requires_image_context([q_text_chart]))
+        self.assertTrue(solver._has_optional_image_context([q_text_chart]))
+
+        chart_canvas = MagicMock()
+        chart_canvas.tag_name = "canvas"
+        chart_canvas.size = {"width": 320, "height": 180}
+        group_canvas = MagicMock()
+        group_canvas.find_elements.side_effect = lambda by, sel: [chart_canvas] if "canvas" in sel else []
+        q_canvas_chart = m.Question(
+            number=1, text="Read graph", q_type=m.QuestionType.DROPDOWN_SELECT,
+            element=q_el, group=group_canvas,
+        )
+        self.assertFalse(solver._requires_image_context([q_canvas_chart]))
+        self.assertTrue(solver._has_optional_image_context([q_canvas_chart]))
+
+        # Genuine image-choice question keeps require_image=True contract
+        choice_img = MagicMock()
+        choice_img.size = {"width": 200, "height": 150}
+        opt_el = MagicMock()
+        opt_el.find_elements.side_effect = lambda by, sel: [choice_img] if "img" in sel else []
+        q_img_choice = m.Question(
+            number=1, text="Which picture?", q_type=m.QuestionType.SINGLE_CHOICE,
+            element=q_el, options=[m.Option("A", "", opt_el)],
+        )
+        self.assertTrue(solver._requires_image_context([q_img_choice]))
+
+    def test_screenshot_false_plain_text_model_falls_back_on_non_choice_diagram(self):
+        solver = self._make_solver(screenshot=False)
+        group_el, q_el = MagicMock(), MagicMock()
+        q_fill = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_el,
+        )
+
+        png_bytes = b"\x89PNG_OPTIONAL_DIAGRAM"
+        encoded_png = base64.b64encode(png_bytes).decode("ascii")
+        solver.driver.execute_script.side_effect = [
+            {"required": False, "optional": True},
+            [1440, 900],
+            False,
+            {"x": 10, "y": 20, "w": 520, "h": 260},
+        ]
+        solver.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": encoded_png},
+            {},
+        ]
+
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            shot = solver._question_screenshot([q_fill])
+            require_image = solver._requires_image_context([q_fill])
+
+        self.assertEqual(shot, png_bytes)
+        self.assertFalse(require_image)
+
+        # Plain-text model rejects image_url on call 1 -> auto-retries plain text even with retry_count=1
+        client = self._make_client()
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="1. photosynthesis"))],
+            model="deepseek-chat",
+            usage=None,
+        )
+        err = Exception("Error code: 400 - unknown variant `image_url`, expected `text`")
+        err.status_code = 400
+        client.client.chat.completions.create.side_effect = [err, ok_resp]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            answer = client.ask(
+                "Complete diagram (1)",
+                retry_count=1,
+                screenshot=shot,
+                require_image=require_image,
+            )
+
+        self.assertEqual(answer, "1. photosynthesis")
+        self.assertEqual(client.client.chat.completions.create.call_count, 2)
+        first_user_msg = client.client.chat.completions.create.call_args_list[0].kwargs["messages"][-1]
+        second_user_msg = client.client.chat.completions.create.call_args_list[1].kwargs["messages"][-1]
+        self.assertIsInstance(first_user_msg["content"], list)
+        self.assertEqual(second_user_msg["content"], "Complete diagram (1)")
+
+        # If optional screenshot capture fails (None), non-choice question still answers in plain text
+        client_no_shot = self._make_client()
+        client_no_shot.client.chat.completions.create.return_value = ok_resp
+        with contextlib.redirect_stdout(io.StringIO()):
+            plain_answer = client_no_shot.ask(
+                "Complete diagram (1)", retry_count=1, screenshot=None, require_image=False,
+            )
+        self.assertEqual(plain_answer, "1. photosynthesis")
+
+        # Contrast: require_image=True still hard-blocks when model rejects image_url
+        client_strict = self._make_client()
+        client_strict.client.chat.completions.create.side_effect = [err, ok_resp]
+        with contextlib.redirect_stdout(io.StringIO()):
+            blocked = client_strict.ask(
+                "Which picture?", retry_count=3, screenshot=shot, require_image=True,
+            )
+        self.assertIsNone(blocked)
+        self.assertEqual(client_strict.client.chat.completions.create.call_count, 1)
+
+    def test_single_execute_script_inspection_cache_reuse_and_cdp_union_elements(self):
+        solver = self._make_solver(screenshot=False)
+        shared_group = MagicMock()
+        q1_el = MagicMock()
+        q2_el = MagicMock()
+        q1 = m.Question(number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=q1_el, group=shared_group)
+        q2 = m.Question(number=2, text="Fill (2)", q_type=m.QuestionType.FILL_IN, element=q2_el, group=shared_group)
+
+        # Case 1: no visual elements -> 1 execute_script total across paired screenshot + require check
+        solver.driver.execute_script.return_value = {"required": False, "optional": False}
+        self.assertIsNone(solver._question_screenshot([q1, q2]))
+        self.assertFalse(solver._requires_image_context([q1, q2]))
+        self.assertEqual(solver.driver.execute_script.call_count, 1)
+        shared_group.find_elements.assert_not_called()
+        q1_el.find_elements.assert_not_called()
+
+        # Case 2: optional diagram present -> single inspection reused + CDP union includes group & all questions
+        solver.driver.execute_script.reset_mock()
+        png_bytes = b"\x89PNG_CDP_UNION"
+        solver.driver.execute_script.side_effect = [
+            {"required": False, "optional": True},
+            [1440, 900],
+            False,
+            {"x": 0, "y": 0, "w": 640, "h": 420},
+        ]
+        solver.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": base64.b64encode(png_bytes).decode("ascii")},
+            {},
+        ]
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            shot = solver._question_screenshot([q1, q2])
+            req = solver._requires_image_context([q1, q2])
+
+        self.assertEqual(shot, png_bytes)
+        self.assertFalse(req)
+        inspect_calls = [
+            call for call in solver.driver.execute_script.call_args_list
+            if call.args and call.args[0] == m.AISolver._INSPECT_IMAGE_CONTEXT_JS
+        ]
+        self.assertEqual(len(inspect_calls), 1)
+        # Rect script receives deduplicated union: [shared_group, q1_el, q2_el]
+        rect_call_elements = solver.driver.execute_script.call_args_list[3].args[1]
+        self.assertEqual(rect_call_elements, [shared_group, q1_el, q2_el])
+        # Standard CDP path ran (no in_iframe native element shortcut)
+        cdp_cmds = [call.args[0] for call in solver.driver.execute_cdp_cmd.call_args_list]
+        self.assertEqual(
+            cdp_cmds,
+            [
+                "Emulation.setDeviceMetricsOverride",
+                "Page.captureScreenshot",
+                "Emulation.clearDeviceMetricsOverride",
+            ],
+        )
 
 
 
